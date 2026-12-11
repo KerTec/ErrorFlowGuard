@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.3"
+VERSION = "1.4"
 PINE = "7.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -1371,26 +1371,85 @@ def _gh_msg(r):
         return r.text[:120] if hasattr(r, "text") else ""
 
 
+# Où écrire : ErrorFlowGuard si le token est celui de KerTec, sinon un dépôt public du compte du token
+TARGET = {"owner": GH_OWNER, "repo": GH_REPO, "branch": GH_BRANCH, "login": "", "scopes": None}
+OWN_REPO = "ict-backtest-resultats"
+_STATE = {"asked": False, "refused": False, "told": False}
+TOKEN_URL = "github.com/settings/tokens/new?scopes=public_repo&description=ict-backtest"
+
+
+def setup_target(token):
+    # Demande à GitHub à qui appartient le token, et choisit le dépôt où écrire. Renvoie (ok, raison).
+    import requests
+    r = requests.get("https://api.github.com/user", headers=gh_headers(token), timeout=20)
+    if r.status_code != 200:
+        return False, "%d : %s" % (r.status_code, _gh_msg(r))
+    login = r.json().get("login") or ""
+    TARGET["login"] = login
+    TARGET["scopes"] = r.headers.get("X-OAuth-Scopes")
+    if login.lower() == GH_OWNER.lower():
+        TARGET.update(owner=GH_OWNER, repo=GH_REPO, branch=GH_BRANCH)
+        return True, ""
+    base = "https://api.github.com/repos/%s/%s" % (login, OWN_REPO)
+    r = requests.get(base, headers=gh_headers(token), timeout=20)
+    if r.status_code == 404:
+        r = requests.post("https://api.github.com/user/repos", headers=gh_headers(token), timeout=30,
+                          json={"name": OWN_REPO, "private": False, "auto_init": True,
+                                "description": "Bilans du backtest ICT à la lettre (Pythonista)"})
+        if r.status_code not in (200, 201):
+            return False, "création de %s/%s refusée (%d : %s)" % (login, OWN_REPO, r.status_code, _gh_msg(r))
+        time.sleep(2)
+    elif r.status_code != 200:
+        return False, "%s/%s : %d : %s" % (login, OWN_REPO, r.status_code, _gh_msg(r))
+    try:
+        branch = r.json().get("default_branch") or "main"
+    except Exception:
+        branch = "main"
+    TARGET.update(owner=login, repo=OWN_REPO, branch=branch)
+    say("ℹ️ Ton token est sur le compte GitHub « %s », pas sur %s." % (login, GH_OWNER))
+    say("   J'envoie les bilans dans github.com/%s/%s." % (login, OWN_REPO))
+    return True, ""
+
+
 def gh_put(token, path, blob, msg):
     # Renvoie (code HTTP, message de GitHub)
     import requests
-    url = API + path
-    sha = None
-    r = requests.get(url, params={"ref": GH_BRANCH}, timeout=20, headers=gh_headers(token, "application/vnd.github.object"))
-    if r.status_code == 200:
-        sha = r.json().get("sha")
-    elif r.status_code in (401, 403):
-        return r.status_code, _gh_msg(r)
-    body = {"message": msg, "content": base64.b64encode(blob).decode("ascii"), "branch": GH_BRANCH}
-    if sha:
-        body["sha"] = sha
-    r = requests.put(url, json=body, timeout=90, headers=gh_headers(token))
-    return r.status_code, ("" if r.status_code in (200, 201) else _gh_msg(r))
+    url = "https://api.github.com/repos/%s/%s/contents/%s" % (TARGET["owner"], TARGET["repo"], path)
+    code, text = 0, ""
+    for attempt in range(2):
+        sha = None
+        r = requests.get(url, params={"ref": TARGET["branch"]}, timeout=20,
+                         headers=gh_headers(token, "application/vnd.github.object"))
+        if r.status_code == 200:
+            sha = r.json().get("sha")
+        elif r.status_code in (401, 403):
+            return r.status_code, _gh_msg(r)
+        body = {"message": msg, "content": base64.b64encode(blob).decode("ascii"), "branch": TARGET["branch"]}
+        if sha:
+            body["sha"] = sha
+        r = requests.put(url, json=body, timeout=90, headers=gh_headers(token))
+        code, text = r.status_code, ("" if r.status_code in (200, 201) else _gh_msg(r))
+        # Dépôt tout juste créé, ou deux envois qui se croisent : GitHub demande parfois quelques secondes
+        if code == 409 or (code == 404 and TARGET["repo"] == OWN_REPO):
+            time.sleep(3)
+            continue
+        break
+    return code, text
+
+
+def explain_token():
+    if TARGET["login"]:
+        say("   Ce token est celui du compte « %s »." % TARGET["login"])
+    sc = TARGET["scopes"]
+    if sc is None:
+        say("   C'est un token « fine-grained » : prends plutôt un token classique.")
+    elif "public_repo" not in sc and "repo" not in sc.replace("public_repo", ""):
+        say("   La case public_repo n'est pas cochée (droits : %s)." % (sc or "aucun"))
 
 
 def flush_pending(token, loc):
-    # Envoie les bilans pas encore envoyés. Si GitHub refuse le token, demande tout de suite un nouveau token
-    # (une fois) et réessaie. Renvoie (token, nombre envoyé, tout est parti ?).
+    # Envoie les bilans pas encore envoyés. Si GitHub refuse, demande un nouveau token (une fois par lancement).
+    # Renvoie (token, nombre envoyé, tout est parti ?).
     mk = os.path.join(data_dir(), "bilans_envoyes.json")
     try:
         with open(mk) as f:
@@ -1420,30 +1479,32 @@ def flush_pending(token, loc):
             continue
         if code in (401, 403, 404) and not _STATE["asked"]:
             _STATE["asked"] = True
-            say("❌ Le token enregistré ne peut pas écrire dans %s (%d : %s)." % (GH_REPO, code, msg))
-            new = ask_token("Ce token ne peut pas écrire dans %s. Colle le NOUVEAU token (Annule pour garder l'ancien)." % GH_REPO)
+            say("❌ GitHub refuse l'écriture dans %s/%s (%d : %s)." % (TARGET["owner"], TARGET["repo"], code, msg))
+            explain_token()
+            _STATE["told"] = True
+            new = ask_token("Ce token ne peut pas écrire. Colle un NOUVEAU token (Annule pour garder l'ancien).")
             if new:
                 token = new
-                continue
+                ok, why = setup_target(token)
+                if ok:
+                    continue
+                say("❌ GitHub refuse aussi ce token (%s)." % why)
         gh_error(code, msg)
         _STATE["refused"] = True
         return token, sent, False
     return token, sent, True
 
 
-# Une seule demande de nouveau token par lancement ; « refused » : GitHub a dit non, on n'insiste pas
-_STATE = {"asked": False, "refused": False}
-TOKEN_URL = "github.com/settings/tokens/new?scopes=public_repo&description=ict-backtest"
-
-
 def gh_error(code, msg):
     if code in (401, 403, 404):
         if code == 401:
             forget_token()
-        say("❌ GitHub refuse l'écriture (%d : %s)." % (code, msg))
+        if not _STATE["told"]:
+            say("❌ GitHub refuse l'écriture (%d : %s)." % (code, msg))
+            explain_token()
         say("   Crée un token classique (la bonne case est déjà cochée) :")
         say("   " + TOKEN_URL)
-        say("   Puis relance ▶ et colle-le : j'enverrai aussi les bilans gardés ici.")
+        say("   Puis relance et colle-le : j'enverrai aussi les bilans gardés ici.")
     else:
         say("❌ GitHub a répondu %s (%s) : bilan gardé sur ton iPhone." % (code, msg))
 
@@ -1519,10 +1580,26 @@ def main():
         return
     # Des bilans d'avant pas encore partis ? On les envoie d'abord : si le token ne marche pas, on le sait tout de suite
     if upload and token:
-        loc0 = os.path.join(data_dir(), "resultats")
-        token, n0, ok0 = flush_pending(token, loc0)
-        if n0:
-            say("📤 %d bilan%s d'avant envoyé%s." % (n0, "s" if n0 > 1 else "", "s" if n0 > 1 else ""))
+        try:
+            ok, why = setup_target(token)
+        except Exception as e:
+            ok, why = False, "pas de réseau : %s" % str(e)[:60]
+        if not ok and why.startswith(("401", "403", "404")):
+            _STATE["asked"] = True
+            say("❌ GitHub refuse ce token (%s)." % why)
+            new = ask_token("GitHub refuse ce token. Colle un NOUVEAU token (Annule pour ne rien envoyer).")
+            if new:
+                token = new
+                ok, why = setup_target(token)
+        if ok:
+            loc0 = os.path.join(data_dir(), "resultats")
+            token, n0, ok0 = flush_pending(token, loc0)
+            if n0:
+                say("📤 %d bilan%s d'avant envoyé%s." % (n0, "s" if n0 > 1 else "", "s" if n0 > 1 else ""))
+        else:
+            _STATE["refused"] = True
+            say("❌ Pas d'envoi possible (%s)." % why)
+            say("   Crée un token classique : " + TOKEN_URL)
     now = int(time.time() * 1000) // M5 * M5
     if local:
         os.environ["ICT_HOME"] = sys.argv[sys.argv.index("--local") + 1]
@@ -1590,7 +1667,8 @@ def main():
     token, n1, ok1 = flush_pending(token, loc)
     if not ok1:
         return
-    say("✅ Envoyé%s. Dis à Claude « c'est lancé »." % (" (%d bilans)" % n1 if n1 > 1 else ""))
+    where = "" if TARGET["repo"] == GH_REPO else " sur github.com/%s/%s" % (TARGET["owner"], TARGET["repo"])
+    say("✅ Envoyé%s%s. Dis à Claude « c'est lancé »." % (" (%d bilans)" % n1 if n1 > 1 else "", where))
     # Les bougies, pour que Claude puisse tester ses améliorations sur les mêmes données (tous les 2 jours)
     mk = os.path.join(data_dir(), "envoi_bougies.json")
     try:
