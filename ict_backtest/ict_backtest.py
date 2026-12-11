@@ -24,8 +24,8 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "2.0"
-PINE = "8.0"
+VERSION = "2.1"
+PINE = "8.1"
 
 # ═══════════════ Tes réglages ═══════════════
 SYMBOLES   = ["ETHUSDT", "BTCUSDT", "SOLUSDT"]  # le premier est le principal ; BTC/ETH servent aussi pour la SMT
@@ -45,9 +45,11 @@ RECHERCHE_JOURS = 1460
 # Les versions comparées : (clé, nom, bougies du moteur en minutes, réglages)
 V8 = dict(winMode="24 h/24", minQ="Tout", entryMode="market", minRR=3.0, maxRR=3.0, tgtR=3.0, useTP=False,
           useBE=False, maxHold=30, memBars=540, trendFilter=True)
+# v8.1 : même entrée, sortie suivie (clôture de 4 h sous le plus bas des 2 derniers jours), 30 jours au plus
+V81 = dict(V8, minRR=20.0, maxRR=20.0, tgtR=20.0, maxHold=180, exitMode="creux", trailN=12)
 REGLAGES = [
-    ("v8", "v8.0 : 4 h, tendance du jour", 240, V8),
-    ("v8_sans", "v8.0 sans le filtre de tendance", 240, dict(V8, trendFilter=False)),
+    ("v81", "v8.1 : 4 h, sortie suivie", 240, V81),
+    ("v8", "v8.0 : 4 h, 3 R ou 5 jours", 240, V8),
     ("v7", "v7.0 : 5 min (tes anciens réglages)", 5, dict(winMode="24 h/24", minQ="Tout")),
 ]
 
@@ -534,6 +536,7 @@ def prelude(D, X, drLen=None):
     P.phDir, P.h1Dir, P.dBias = array("b", [0]) * n, array("b", [0]) * n, array("b", [0]) * n
     P.md = array("h", [0]) * n
     P.dTrend = array("b", [0]) * n
+    P.ema20, P.ema50 = fa(), fa()
     P.fvgBear, P.fvgBull, P.smtBear, P.smtBull, P.newDay, P.gate = ba(), ba(), ba(), ba(), ba(), ba()
     P.kWE, P.kLon, P.kAm, P.kPm, P.kSB, P.kMac, P.kNews, P.kAsia = ba(), ba(), ba(), ba(), ba(), ba(), ba(), ba()
     P.bsl, P.ssl, P.pvH, P.pvL = [None] * n, [None] * n, [None] * n, [None] * n
@@ -572,6 +575,9 @@ def prelude(D, X, drLen=None):
         atrV = trg if isna(atrV) else (atrV * 13 + trg) / 14
         atrS = trg if isna(atrS) else (atrS * 287 + trg) / 288
         P.atr[i] = atrV
+        e20 = c5 if i == 0 else 2.0 / 21 * c5 + (1 - 2.0 / 21) * P.ema20[i - 1]
+        e50 = c5 if i == 0 else 2.0 / 51 * c5 + (1 - 2.0 / 51) * P.ema50[i - 1]
+        P.ema20[i], P.ema50[i] = e20, e50
         P.volR[i] = atrV / atrS if atrS > 0 else NAN
         c5Prev = c5
         if i >= 6:
@@ -755,7 +761,7 @@ class Setup(object):
     __slots__ = ("dir", "st", "lvl", "name", "major", "timing", "disp", "ext", "dExt", "bar0", "red", "cnt", "out",
                  "smt", "fTop", "fBot", "fOk", "entry", "stp", "tgt", "rsk", "rr", "ote", "grade", "acc", "skip",
                  "oBar", "oTime", "t0", "tTime", "bAl", "lqN", "lqNm", "lqLv", "model", "pw", "fillPx", "tBar",
-                 "tStop", "beArm", "be", "tp1", "tp2", "hit1", "hit2", "rem", "rAcc", "pAcc", "x", "mfe", "mae")
+                 "tStop", "beArm", "be", "tp1", "tp2", "hit1", "hit2", "rem", "rAcc", "pAcc", "x", "mfe", "mae", "best")
 
     def __init__(self):
         self.dir = self.st = self.bar0 = self.cnt = self.out = self.oBar = self.oTime = self.t0 = 0
@@ -766,6 +772,7 @@ class Setup(object):
         self.major = self.timing = self.smt = self.fOk = self.ote = self.acc = False
         self.beArm = self.be = self.hit1 = self.hit2 = False
         self.disp = self.pw = self.rAcc = self.pAcc = self.mfe = self.mae = 0.0
+        self.best = NAN
         self.grade = 3
         self.bAl = 1
         self.rem = 1.0
@@ -835,6 +842,8 @@ def engine(P, cfg):
     maxTrades, needSMT, maxSetups = g["maxTrades"], g["needSMT"], g["maxSetups"]
     reclaimBars, confirmBars, validBars, maxHold = g["reclaimBars"], g["confirmBars"], g["validBars"], g["maxHold"]
     stopBuf, autoMin, memBars, feePct = g["stopBuf"], g["autoMin"], g["memBars"], g["feePct"]
+    exitMode, trailN, chanK = g.get("exitMode", "fixe"), g.get("trailN", 12), g.get("chanK", 3.0)
+    emaX = P.ema50 if g.get("emaN", 20) == 50 else P.ema20
     q1 = tp1Pct / 100
     q2 = min(tp2Pct / 100, 1 - q1)
     fee = feePct / 100
@@ -949,7 +958,7 @@ def engine(P, cfg):
         H2, L2 = Hh[i - 2], L[i - 2]
         for s in setups:
             exitPx = NAN
-            byTime = byStop = False
+            byTime = byStop = byTrail = False
             killWhy = ""
             d = s.dir
             if biasBroken and s.st < 4 and d == dBias and s.bar0 < bbAt:
@@ -958,6 +967,7 @@ def engine(P, cfg):
                 s.st = 9
             elif s.st == 4 and i > s.tBar:
                 # (analyse seulement) le plus loin que le prix est allé pour et contre le trade
+                s.best = c5 if isna(s.best) else (max(s.best, c5) if d == 1 else min(s.best, c5))
                 fav = (h5 - s.fillPx) if d == 1 else (s.fillPx - l5)
                 adv = (s.fillPx - l5) if d == 1 else (h5 - s.fillPx)
                 if fav > s.mfe:
@@ -990,6 +1000,15 @@ def engine(P, cfg):
                     elif i - s.tBar >= maxHold:
                         exitPx = c5
                         byTime = True
+                    elif exitMode == "creux" and ((c5 < min(L[i - trailN:i])) if d == 1 else (c5 > max(Hh[i - trailN:i]))):
+                        exitPx = c5
+                        byTrail = True
+                    elif exitMode == "suiveur" and ((c5 < s.best - chanK * atrV) if d == 1 else (c5 > s.best + chanK * atrV)):
+                        exitPx = c5
+                        byTrail = True
+                    elif exitMode == "moyenne" and ((c5 < emaX[i]) if d == 1 else (c5 > emaX[i])):
+                        exitPx = c5
+                        byTrail = True
                     elif useBE and not s.be:
                         if (c5 > s.red) if d == 1 else (c5 < s.red):
                             s.beArm = True
@@ -1010,6 +1029,7 @@ def engine(P, cfg):
                     s.rem = 1.0
                     s.rAcc = s.pAcc = 0.0
                     s.hit1 = s.hit2 = False
+                    s.best = c5
                     s.mfe = max(0.0, ((c5 - s.fillPx) if d == 1 else (s.fillPx - c5)))
                     s.mae = max(0.0, ((s.fillPx - l5) if d == 1 else (h5 - s.fillPx)))
                     s.st = 4
@@ -1104,6 +1124,7 @@ def engine(P, cfg):
                         if g.get("entryMode") == "market":
                             # Test 1 h : entrée au marché à la clôture de la vraie cassure, pas d'ordre dans la FVG
                             s.fillPx = c5
+                            s.best = c5
                             s.tBar = i
                             s.tTime = t5
                             s.tStop = s.stp
@@ -1142,7 +1163,9 @@ def engine(P, cfg):
                 cg = cat_of(s.grade, s.bAl, s.model)
                 mem.append((i, cg, r, s.acc))
                 memDirty = True
-                if byTime:
+                if byTrail:
+                    fin = "sortie suivie"
+                elif byTime:
                     fin = "temps"
                 elif byStop:
                     fin = ("tp2_be" if s.hit2 else "tp1_be") if s.hit1 else ("be" if s.be else "stop")
@@ -1692,9 +1715,7 @@ V8_DEBUT = 1796990400000  # 11/12/2026 12 h UTC : la v8.0 a été choisie avec l
 def suivi_v8(d1h):
     if not d1h:
         return
-    say("")
-    say("📈 Suivi de la v8.0 depuis le 11/12/26 (bougies jamais vues) :")
-    tot, tot4, parts = [], [], []
+    res = {}
     for sym in RECHERCHE:
         D = d1h.get(sym)
         if D is None or not D["t"]:
@@ -1702,23 +1723,38 @@ def suivi_v8(d1h):
         oth = d1h.get("ETHUSDT" if sym == "BTCUSDT" else "BTCUSDT")
         try:
             P = prelude(to_tf(D, 4 * H1), to_tf(oth, 4 * H1), drLen=6)
-            out = engine(P, V8)
+            res[sym] = [[r for r in engine(P, cfg)["trades"] if r[I_ACC]] for cfg in (V8, V81)]
         except Exception as e:
             say("   %s : %s" % (sym, str(e)[:60]))
+    if not res:
+        return
+    say("")
+    say("📈 Suivi de la v8.1 depuis le 11/12/26 (bougies jamais vues) :")
+    tot, parts = [], []
+    for sym in RECHERCHE:
+        if sym not in res:
             continue
-        acc = [r for r in out["trades"] if r[I_ACC]]
-        fw = [r[I_R] for r in acc if r[I_TO] >= V8_DEBUT]
+        fw = [r[I_R] for r in res[sym][1] if r[I_TO] >= V8_DEBUT]
         tot += fw
-        tot4 += [r[I_R] for r in acc]
-        parts.append("%s %d%s" % (sym[:-4], len(fw), (" %s" % fr(sum(fw), 1, True)) if fw else ""))
+        if fw:
+            parts.append("%s %d %s" % (sym[:-4], len(fw), fr(sum(fw), 1, True)))
     for k in range(0, len(parts), 4):
         say("   " + " · ".join(parts[k:k + 4]))
     if tot:
         say("   Total : %d trades · %s R par trade · %s R" % (len(tot), fr(sum(tot) / len(tot), 2, True), fr(sum(tot), 1, True)))
     else:
-        say("   Total : pas encore de trade fini depuis le 11/12.")
-    if tot4:
-        say("   Pour comparer, sur 4 ans : %d trades · %s R par trade" % (len(tot4), fr(sum(tot4) / len(tot4), 2, True)))
+        say("   Pas encore de trade fini depuis le 11/12.")
+    say("🔎 v8.0 contre v8.1 sur 4 ans (frais compris) :")
+    for grp, syms in (("12 premières cryptos", RECHERCHE[:12]), ("%d nouvelles cryptos" % len(RECHERCHE[12:]), RECHERCHE[12:])):
+        syms = [x for x in syms if x in res]
+        if not syms:
+            continue
+        for k, name in ((0, "v8.0"), (1, "v8.1")):
+            R = [r[I_R] for x in syms for r in res[x][k]]
+            win = sum(1 for x in syms if sum(r[I_R] for r in res[x][k]) > 0)
+            if R:
+                say("   %s · %s : %d trades · %s R/trade · total %s R · %d/%d cryptos gagnantes" % (
+                    grp, name, len(R), fr(sum(R) / len(R), 2, True), fr(sum(R), 0, True), win, len(syms)))
 
 
 def send_console():
@@ -1810,7 +1846,7 @@ def report(results, data, t_start, risk):
                 L.append("  " + " · ".join(parts))
         if si > 0:
             continue
-        main = results[sym].get("v8") or next(iter(results[sym].values()))
+        main = results[sym].get("v81") or next(iter(results[sym].values()))
         L.append("")
         L.append("Chaque note (tous les setups simulés, %s) :" % main["nom"].split(" :")[0])
         L.extend(table(main["tous_par_note"]))
