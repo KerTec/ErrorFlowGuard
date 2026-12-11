@@ -24,8 +24,8 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "2.2"
-PINE = "8.2"
+VERSION = "2.3"
+PINE = "8.2.2"
 
 # ═══════════════ Tes réglages ═══════════════
 SYMBOLES   = ["ETHUSDT", "BTCUSDT", "SOLUSDT"]  # le premier est le principal ; BTC/ETH servent aussi pour la SMT
@@ -41,6 +41,9 @@ RECHERCHE = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", 
              "ATOMUSDT", "NEARUSDT", "UNIUSDT", "ETCUSDT", "FILUSDT", "APTUSDT", "ARBUSDT", "OPUSDT", "INJUSDT",
              "SUIUSDT", "AAVEUSDT", "BCHUSDT", "XLMUSDT", "HBARUSDT", "ICPUSDT", "TAOUSDT", "ZECUSDT", "PEPEUSDT"]
 RECHERCHE_JOURS = 1460
+# Les cryptos que tu trades et qui ne sont pas dans la liste : testées à part (elles ne changent pas les deux groupes)
+MES_CRYPTOS = ["ONDOUSDT"]
+TOUTES = RECHERCHE + [x for x in MES_CRYPTOS if x not in RECHERCHE]
 
 # Les versions comparées : (clé, nom, bougies du moteur en minutes, réglages)
 V8 = dict(winMode="24 h/24", minQ="Tout", entryMode="market", minRR=3.0, maxRR=3.0, tgtR=3.0, useTP=False,
@@ -401,10 +404,10 @@ def research_data(token):
             sent = json.load(f)
     except Exception:
         sent = {}
-    say("📚 Données de recherche pour Claude (1 h, %d cryptos, %d ans)…" % (len(RECHERCHE), RECHERCHE_JOURS // 365))
+    say("📚 Données de recherche pour Claude (1 h, %d cryptos, %d ans)…" % (len(TOUTES), RECHERCHE_JOURS // 365))
     n_ok = 0
     loaded = {}
-    for sym in RECHERCHE:
+    for sym in TOUTES:
         try:
             D = load_1h(sym, now - RECHERCHE_JOURS * DAY, now)
         except Exception as e:
@@ -1720,7 +1723,7 @@ def suivi_v8(d1h):
     if not d1h:
         return
     res = {}
-    for sym in RECHERCHE:
+    for sym in TOUTES:
         D = d1h.get(sym)
         if D is None or not D["t"]:
             continue
@@ -1735,7 +1738,7 @@ def suivi_v8(d1h):
     say("")
     say("📈 Suivi de la v8.2 depuis le 11/12/26 (bougies jamais vues) :")
     tot, parts = [], []
-    for sym in RECHERCHE:
+    for sym in TOUTES:
         if sym not in res:
             continue
         fw = [r[I_R] for r in res[sym][2] if r[I_TO] >= V8_DEBUT]
@@ -1749,7 +1752,9 @@ def suivi_v8(d1h):
     else:
         say("   Pas encore de trade fini depuis le 11/12.")
     say("🔎 Les 3 sorties sur 4 ans (frais compris) :")
-    for grp, syms in (("12 premières cryptos", RECHERCHE[:12]), ("%d nouvelles cryptos" % len(RECHERCHE[12:]), RECHERCHE[12:])):
+    mes = [x for x in MES_CRYPTOS if x not in RECHERCHE]
+    for grp, syms in (("12 premières cryptos", RECHERCHE[:12]), ("%d nouvelles cryptos" % len(RECHERCHE[12:]), RECHERCHE[12:]),
+                      ("tes cryptos (" + " ".join(x[:-4] for x in mes) + ")", mes)):
         syms = [x for x in syms if x in res]
         if not syms:
             continue
