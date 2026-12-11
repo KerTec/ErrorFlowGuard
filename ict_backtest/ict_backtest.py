@@ -24,14 +24,14 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "2.1"
-PINE = "8.1"
+VERSION = "2.2"
+PINE = "8.2"
 
 # ═══════════════ Tes réglages ═══════════════
 SYMBOLES   = ["ETHUSDT", "BTCUSDT", "SOLUSDT"]  # le premier est le principal ; BTC/ETH servent aussi pour la SMT
 JOURS      = 730      # jours testés (plus 14 jours de chauffe avant)
 CAPITAL    = 1000.0   # ton capital (USDT)
-RISQUE_PCT = 0.5      # ce que tu acceptes de perdre par trade (% du capital)
+RISQUE_PCT = 1.0      # ce que tu acceptes de perdre par trade (% du capital)
 ENVOYER    = True     # envoyer le bilan sur GitHub pour Claude
 
 # Données de recherche pour Claude : bougies d'une heure, plusieurs cryptos, plusieurs années (léger et rapide)
@@ -47,8 +47,11 @@ V8 = dict(winMode="24 h/24", minQ="Tout", entryMode="market", minRR=3.0, maxRR=3
           useBE=False, maxHold=30, memBars=540, trendFilter=True)
 # v8.1 : même entrée, sortie suivie (clôture de 4 h sous le plus bas des 2 derniers jours), 30 jours au plus
 V81 = dict(V8, minRR=20.0, maxRR=20.0, tgtR=20.0, maxHold=180, exitMode="creux", trailN=12)
+# v8.2 : même entrée, stop suiveur (clôture de 4 h à 3 ATR sous le meilleur prix du trade), 30 jours au plus
+V82 = dict(V81, exitMode="suiveur", chanK=3.0)
 REGLAGES = [
-    ("v81", "v8.1 : 4 h, sortie suivie", 240, V81),
+    ("v82", "v8.2 : 4 h, stop suiveur 3 ATR", 240, V82),
+    ("v81", "v8.1 : 4 h, dernier creux 2 jours", 240, V81),
     ("v8", "v8.0 : 4 h, 3 R ou 5 jours", 240, V8),
     ("v7", "v7.0 : 5 min (tes anciens réglages)", 5, dict(winMode="24 h/24", minQ="Tout")),
 ]
@@ -1164,7 +1167,7 @@ def engine(P, cfg):
                 mem.append((i, cg, r, s.acc))
                 memDirty = True
                 if byTrail:
-                    fin = "sortie suivie"
+                    fin = "suivie"
                 elif byTime:
                     fin = "temps"
                 elif byStop:
@@ -1293,7 +1296,8 @@ FAMILLE = ("avec biais", "sans/contre", "suite")
 NOTES = ("A+", "A", "B", "C")
 SESS = (("LON", "Londres"), ("AM", "NY matin"), ("PM", "NY après-midi"), ("ASIE", "Asie"), ("HORS", "Autres heures"))
 FINS = (("stop", "Stop touché"), ("be", "Stop à l'entrée"), ("tp1_be", "TP1 puis entrée"),
-        ("tp2_be", "TP1+TP2 puis entrée"), ("objectif", "Objectif"), ("temps", "Temps écoulé"), ("tp_tout", "TP1+TP2"))
+        ("tp2_be", "TP1+TP2 puis entrée"), ("objectif", "Objectif"), ("temps", "Temps écoulé"), ("tp_tout", "TP1+TP2"),
+        ("suivie", "Sortie suivie"))
 I_T0, I_TO, I_TE, I_TX, I_DIR, I_MOD, I_NOTE, I_AL, I_CAT, I_ACC, I_SKIP = range(11)
 I_R, I_FIN, I_SESS, I_PHASE, I_VOL = 18, 20, 31, 32, 34
 
@@ -1723,18 +1727,18 @@ def suivi_v8(d1h):
         oth = d1h.get("ETHUSDT" if sym == "BTCUSDT" else "BTCUSDT")
         try:
             P = prelude(to_tf(D, 4 * H1), to_tf(oth, 4 * H1), drLen=6)
-            res[sym] = [[r for r in engine(P, cfg)["trades"] if r[I_ACC]] for cfg in (V8, V81)]
+            res[sym] = [[r for r in engine(P, cfg)["trades"] if r[I_ACC]] for cfg in (V8, V81, V82)]
         except Exception as e:
             say("   %s : %s" % (sym, str(e)[:60]))
     if not res:
         return
     say("")
-    say("📈 Suivi de la v8.1 depuis le 11/12/26 (bougies jamais vues) :")
+    say("📈 Suivi de la v8.2 depuis le 11/12/26 (bougies jamais vues) :")
     tot, parts = [], []
     for sym in RECHERCHE:
         if sym not in res:
             continue
-        fw = [r[I_R] for r in res[sym][1] if r[I_TO] >= V8_DEBUT]
+        fw = [r[I_R] for r in res[sym][2] if r[I_TO] >= V8_DEBUT]
         tot += fw
         if fw:
             parts.append("%s %d %s" % (sym[:-4], len(fw), fr(sum(fw), 1, True)))
@@ -1744,12 +1748,12 @@ def suivi_v8(d1h):
         say("   Total : %d trades · %s R par trade · %s R" % (len(tot), fr(sum(tot) / len(tot), 2, True), fr(sum(tot), 1, True)))
     else:
         say("   Pas encore de trade fini depuis le 11/12.")
-    say("🔎 v8.0 contre v8.1 sur 4 ans (frais compris) :")
+    say("🔎 Les 3 sorties sur 4 ans (frais compris) :")
     for grp, syms in (("12 premières cryptos", RECHERCHE[:12]), ("%d nouvelles cryptos" % len(RECHERCHE[12:]), RECHERCHE[12:])):
         syms = [x for x in syms if x in res]
         if not syms:
             continue
-        for k, name in ((0, "v8.0"), (1, "v8.1")):
+        for k, name in ((0, "v8.0 fixe"), (1, "v8.1 creux"), (2, "v8.2 suiveur")):
             R = [r[I_R] for x in syms for r in res[x][k]]
             win = sum(1 for x in syms if sum(r[I_R] for r in res[x][k]) > 0)
             if R:
@@ -1846,7 +1850,7 @@ def report(results, data, t_start, risk):
                 L.append("  " + " · ".join(parts))
         if si > 0:
             continue
-        main = results[sym].get("v81") or next(iter(results[sym].values()))
+        main = results[sym].get("v82") or next(iter(results[sym].values()))
         L.append("")
         L.append("Chaque note (tous les setups simulés, %s) :" % main["nom"].split(" :")[0])
         L.extend(table(main["tous_par_note"]))
