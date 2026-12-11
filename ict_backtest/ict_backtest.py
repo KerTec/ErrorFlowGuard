@@ -24,8 +24,8 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "2.3"
-PINE = "8.2.2"
+VERSION = "2.4"
+PINE = "8.3"
 
 # ═══════════════ Tes réglages ═══════════════
 SYMBOLES   = ["ETHUSDT", "BTCUSDT", "SOLUSDT"]  # le premier est le principal ; BTC/ETH servent aussi pour la SMT
@@ -52,11 +52,12 @@ V8 = dict(winMode="24 h/24", minQ="Tout", entryMode="market", minRR=3.0, maxRR=3
 V81 = dict(V8, minRR=20.0, maxRR=20.0, tgtR=20.0, maxHold=180, exitMode="creux", trailN=12)
 # v8.2 : même entrée, stop suiveur (clôture de 4 h à 3 ATR sous le meilleur prix du trade), 30 jours au plus
 V82 = dict(V81, exitMode="suiveur", chanK=3.0)
+# v8.3 : même chose, mais le stop n'est jamais à plus de 1 ATR de l'entrée (avant : derrière la mèche, 3 ATR en moyenne)
+V83 = dict(V82, stopCapATR=1.0)
 REGLAGES = [
-    ("v82", "v8.2 : 4 h, stop suiveur 3 ATR", 240, V82),
-    ("v81", "v8.1 : 4 h, dernier creux 2 jours", 240, V81),
+    ("v83", "v8.3 : 4 h, stop 1 ATR, stop suiveur", 240, V83),
+    ("v82", "v8.2 : 4 h, stop derrière la mèche, stop suiveur", 240, V82),
     ("v8", "v8.0 : 4 h, 3 R ou 5 jours", 240, V8),
-    ("v7", "v7.0 : 5 min (tes anciens réglages)", 5, dict(winMode="24 h/24", minQ="Tout")),
 ]
 
 # ═══════════════ GitHub ═══════════════
@@ -530,6 +531,26 @@ def prelude(D, X, drLen=None):
                 XL[i] = X["l"][j]
     P = Obj()
     P.n, P.t, P.o, P.h, P.l, P.c = n, T, O, Hh, L, C
+    P.xTrend = array("b", [0]) * n
+    if X is not None:
+        xT, cur, ema, tr, aX = {}, None, None, 0, 2.0 / 21
+        XT, XC = X["t"], X["c"]
+        for j in range(len(XT)):
+            dd = XT[j] // DAY
+            if cur is None:
+                cur = dd
+            elif dd != cur:
+                dcl = XC[j - 1]
+                ema = dcl if ema is None else aX * dcl + (1 - aX) * ema
+                tr = 1 if dcl > ema else -1 if dcl < ema else 0
+                cur = dd
+            xT[XT[j]] = tr
+        last = 0
+        for i in range(n):
+            v = xT.get(T[i])
+            if v is not None:
+                last = v
+            P.xTrend[i] = last
 
     def fa():
         return array("d", [NAN]) * n
@@ -1074,7 +1095,17 @@ def engine(P, cfg):
                     if g.get("entryMode") == "market":
                         e = c5
                     sp = s.ext + stopBuf * atrV if d == -1 else s.ext - stopBuf * atrV
+                    if g.get("stopMode") == "bougie":
+                        # Stop juste au-delà de la bougie de cassure (au moins 0,5 ATR de l'entrée)
+                        sp = h5 + stopBuf * atrV if d == -1 else l5 - stopBuf * atrV
+                        if abs(sp - e) < 0.5 * atrV:
+                            sp = e + 0.5 * atrV if d == -1 else e - 0.5 * atrV
                     rk = (sp - e) * (1 if d == -1 else -1)
+                    capK = g.get("stopCapATR")
+                    if capK and rk > capK * atrV:
+                        # Stop rapproché : jamais plus loin que capK × ATR de l'entrée
+                        rk = capK * atrV
+                        sp = e + rk if d == -1 else e - rk
                     tgt0 = pick_target(d, e, rk, bsl, ssl) if rk > 0 else NAN
                     gone = rk > 0 and (c5 - e) * d >= 0.5 * abs(tgt0 - e)
                     if rk > 0 and not gone:
@@ -1111,6 +1142,10 @@ def engine(P, cfg):
                             s.skip = "cette note perd ici" if (minQ == AUTO and gN[cG] >= autoMin) else "note trop faible"
                         elif g.get("trendFilter") and P.dTrend[i] != d:
                             s.skip = "contre la tendance du jour"
+                        elif g.get("btcFilter") and P.xTrend[i] != d:
+                            s.skip = "contre la tendance de BTC"
+                        elif g.get("stopMaxATR") and rk > g["stopMaxATR"] * atrV:
+                            s.skip = "stop trop loin"
                         elif not bothWays and s.bAl != 1:
                             s.skip = "pas dans le sens du biais"
                         elif cleanOnly and s.lqN > 0:
@@ -1730,13 +1765,13 @@ def suivi_v8(d1h):
         oth = d1h.get("ETHUSDT" if sym == "BTCUSDT" else "BTCUSDT")
         try:
             P = prelude(to_tf(D, 4 * H1), to_tf(oth, 4 * H1), drLen=6)
-            res[sym] = [[r for r in engine(P, cfg)["trades"] if r[I_ACC]] for cfg in (V8, V81, V82)]
+            res[sym] = [[r for r in engine(P, cfg)["trades"] if r[I_ACC]] for cfg in (V8, V82, V83)]
         except Exception as e:
             say("   %s : %s" % (sym, str(e)[:60]))
     if not res:
         return
     say("")
-    say("📈 Suivi de la v8.2 depuis le 11/12/26 (bougies jamais vues) :")
+    say("📈 Suivi de la v8.3 depuis le 11/12/26 (bougies jamais vues) :")
     tot, parts = [], []
     for sym in TOUTES:
         if sym not in res:
@@ -1758,7 +1793,7 @@ def suivi_v8(d1h):
         syms = [x for x in syms if x in res]
         if not syms:
             continue
-        for k, name in ((0, "v8.0 fixe"), (1, "v8.1 creux"), (2, "v8.2 suiveur")):
+        for k, name in ((0, "v8.0 fixe"), (1, "v8.2 suiveur"), (2, "v8.3 stop 1 ATR")):
             R = [r[I_R] for x in syms for r in res[x][k]]
             win = sum(1 for x in syms if sum(r[I_R] for r in res[x][k]) > 0)
             if R:
@@ -1855,7 +1890,7 @@ def report(results, data, t_start, risk):
                 L.append("  " + " · ".join(parts))
         if si > 0:
             continue
-        main = results[sym].get("v82") or next(iter(results[sym].values()))
+        main = results[sym].get("v83") or next(iter(results[sym].values()))
         L.append("")
         L.append("Chaque note (tous les setups simulés, %s) :" % main["nom"].split(" :")[0])
         L.extend(table(main["tous_par_note"]))
