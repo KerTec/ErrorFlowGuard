@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 PINE = "8.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -401,17 +401,21 @@ def research_data(token):
         if prev[0] == hsh or time.time() - prev[1] < 20 * 3600:
             n_ok += 1
             continue
-        try:
-            code, msg = gh_put(token, GH_DIR + "/donnees_1h/%s_1h.csv.gz" % sym, blob, "Bougies 1 h %s" % sym)
-        except Exception as e:
-            say("   %s : %s" % (sym, str(e)[:60]))
-            break
+        code, msg = 0, ""
+        for attempt in range(2):
+            try:
+                code, msg = gh_put(token, GH_DIR + "/donnees_1h/%s_1h.csv.gz" % sym, blob, "Bougies 1 h %s" % sym)
+                break
+            except Exception as e:
+                code, msg = 0, str(e)[:60]
+                time.sleep(3)
         if code in (200, 201):
             sent[sym] = [hsh, time.time()]
             n_ok += 1
         else:
-            say("   %s : GitHub a répondu %s (%s)" % (sym, code, msg))
-            break
+            say("   %s : envoi raté (%s %s), je réessaierai au prochain lancement" % (sym, code or "réseau", msg))
+            if code in (401, 403, 404):
+                break
         with open(mk, "w") as f:
             json.dump(sent, f)
     say("   %d cryptos à jour." % n_ok)
