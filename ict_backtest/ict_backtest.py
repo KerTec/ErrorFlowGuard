@@ -24,12 +24,12 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.4"
+VERSION = "1.5"
 PINE = "7.0"
 
 # ═══════════════ Tes réglages ═══════════════
-SYMBOLES   = ["ETHUSDT", "BTCUSDT"]  # le premier est le principal ; BTC sert aussi pour la SMT
-JOURS      = 180      # jours testés (plus 14 jours de chauffe avant)
+SYMBOLES   = ["ETHUSDT", "BTCUSDT", "SOLUSDT"]  # le premier est le principal ; BTC/ETH servent aussi pour la SMT
+JOURS      = 730      # jours testés (plus 14 jours de chauffe avant)
 CAPITAL    = 1000.0   # ton capital (USDT)
 RISQUE_PCT = 0.5      # ce que tu acceptes de perdre par trade (% du capital)
 ENVOYER    = True     # envoyer le bilan sur GitHub pour Claude
@@ -244,9 +244,25 @@ def fetch_klines(sym, start, end):
                     dec = d
         t = int(data[-1][0]) + M5
         nreq += 1
-        if nreq % 15 == 0:
-            say("   … %s jusqu'au %s" % (sym, paris(t, "%d/%m")))
+        if nreq % 30 == 0:
+            say("   … %s jusqu'au %s" % (sym, paris(t, "%d/%m/%y")))
     return rows, min(dec, 8)
+
+
+def half_years(T):
+    # Découpe les bougies par semestre (UTC) : [("2025-2", début, fin), ...]
+    out = []
+    a = 0
+    for i in range(1, len(T) + 1):
+        if i == len(T) or _half(T[i]) != _half(T[a]):
+            out.append((_half(T[a]), a, i))
+            a = i
+    return out
+
+
+def _half(t):
+    d = datetime.fromtimestamp(t // 1000, timezone.utc)
+    return "%d-%d" % (d.year, 1 if d.month <= 6 else 2)
 
 
 def data_dir():
@@ -273,12 +289,26 @@ def load_symbol(sym, start, now, offline=False):
         if not T or T[0] > start + M5:
             end_b = T[0] if T else now
             say("📥 %s : téléchargement de %d jours de bougies de 5 min…" % (sym, max(1, (end_b - start) // DAY)))
-            rows, dec = fetch_klines(sym, start, end_b)
-            rows = [r for r in rows if r[0] < end_b]
-            D["dec"] = max(D["dec"], dec)
-            for key, j in (("t", 0), ("o", 1), ("h", 2), ("l", 3), ("c", 4)):
-                D[key] = [r[j] for r in rows] + D[key]
-            changed = changed or bool(rows)
+            pre = dict(t=[], o=[], h=[], l=[], c=[])
+            a = start
+            while a < end_b:
+                b = min(a + 30 * DAY, end_b)
+                rows, dec = fetch_klines(sym, a, b)
+                rows = [r for r in rows if a <= r[0] < b]
+                D["dec"] = max(D["dec"], dec)
+                for key, j in (("t", 0), ("o", 1), ("h", 2), ("l", 3), ("c", 4)):
+                    pre[key].extend(r[j] for r in rows)
+                a = b
+                npiece = len(pre["t"]) // (30 * 288)
+                if a == end_b or npiece % 3 == 0:
+                    say("   … %s jusqu'au %s" % (sym, paris(a - M5, "%d/%m/%y")))
+                if pre["t"]:
+                    with open(path, "wb") as f:
+                        f.write(enc_csvgz(sym, D["dec"], pre["t"] + D["t"], pre["o"] + D["o"], pre["h"] + D["h"],
+                                          pre["l"] + D["l"], pre["c"] + D["c"]))
+            for key in ("t", "o", "h", "l", "c"):
+                D[key] = pre[key] + D[key]
+            changed = changed or bool(pre["t"])
         last = D["t"][-1] if D["t"] else start - M5
         if last + M5 < now:
             rows, dec = fetch_klines(sym, last + M5, now)
@@ -1643,8 +1673,7 @@ def main():
         donnees={s: dict(de=D["t"][0], a=D["t"][-1], bougies=len(D["t"]), dec=D["dec"]) for s, D in data.items() if D["t"]},
         debut_stats=t_start, colonnes=COLS,
         resultats={s: {k: {kk: vv for kk, vv in v.items()} for k, v in r.items()} for s, r in results.items()},
-        trades={s: {k: compact(v) for k, v in a.items()} for s, a in accs.items()},
-        simules={sym0: compact(alls[sym0].get("24h_tout", []))},
+        trades={sym0: {k: compact(v) for k, v in accs[sym0].items()}},
         duree_s=round(time.time() - t_run, 1),
     )
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -1669,7 +1698,9 @@ def main():
         return
     where = "" if TARGET["repo"] == GH_REPO else " sur github.com/%s/%s" % (TARGET["owner"], TARGET["repo"])
     say("✅ Envoyé%s%s. Dis à Claude « c'est lancé »." % (" (%d bilans)" % n1 if n1 > 1 else "", where))
-    # Les bougies, pour que Claude puisse tester ses améliorations sur les mêmes données (tous les 2 jours)
+    # Les bougies, pour que Claude teste ses améliorations sur les mêmes données : un fichier par semestre,
+    # renvoyé seulement s'il a changé
+    import hashlib
     mk = os.path.join(data_dir(), "envoi_bougies.json")
     try:
         with open(mk) as f:
@@ -1677,20 +1708,26 @@ def main():
     except Exception:
         sent = {}
     for sym, D in data.items():
-        if not D["t"] or D["t"][-1] - sent.get(sym, 0) < 2 * DAY:
-            continue
-        try:
-            blob2 = enc_csvgz(sym, D["dec"], D["t"], D["o"], D["h"], D["l"], D["c"])
-            code2, msg2 = gh_put(token, GH_DIR + "/donnees/%s_5m.csv.gz" % sym, blob2, "Bougies %s" % sym)
+        if not isinstance(sent.get(sym), dict):
+            sent[sym] = {}
+        for key, a, b in half_years(D["t"]):
+            blob2 = enc_csvgz(sym, D["dec"], D["t"][a:b], D["o"][a:b], D["h"][a:b], D["l"][a:b], D["c"][a:b])
+            hsh = hashlib.sha1(gzip.decompress(blob2)).hexdigest()
+            if sent[sym].get(key) == hsh:
+                continue
+            try:
+                code2, msg2 = gh_put(token, GH_DIR + "/donnees/%s_5m_%s.csv.gz" % (sym, key), blob2, "Bougies %s %s" % (sym, key))
+            except Exception as e:
+                say("   bougies %s %s : %s" % (sym, key, str(e)[:60]))
+                break
             if code2 in (200, 201):
-                sent[sym] = D["t"][-1]
-                say("   bougies %s envoyées (%d ko)" % (sym, len(blob2) // 1024))
+                sent[sym][key] = hsh
+                say("   bougies %s %s envoyées (%d ko)" % (sym, key, len(blob2) // 1024))
             else:
-                say("   bougies %s : GitHub a répondu %s (%s)" % (sym, code2, msg2))
-        except Exception as e:
-            say("   bougies %s : %s" % (sym, str(e)[:60]))
-    with open(mk, "w") as f:
-        json.dump(sent, f)
+                say("   bougies %s %s : GitHub a répondu %s (%s)" % (sym, key, code2, msg2))
+                break
+        with open(mk, "w") as f:
+            json.dump(sent, f)
     say("Fait en %s s." % fr(time.time() - t_run, 0))
 
 

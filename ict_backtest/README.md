@@ -1,7 +1,7 @@
 # Backtest « ICT à la lettre » pour Pythonista
 
 Il rejoue le script TradingView « ICT à la lettre » (v7.0) bougie de 5 min par bougie de 5 min, sur les vraies
-données de Binance (ETHUSDT et BTCUSDT, 180 jours). Il compare quatre réglages :
+données de Binance (ETHUSDT, BTCUSDT et SOLUSDT, 2 ans). Il compare quatre réglages :
 
 - 24 h/24 + Tout (les réglages que tu utilises) ;
 - killzones + Auto (les réglages par défaut) ;
@@ -30,7 +30,9 @@ Colle-le seulement dans cette fenêtre, jamais dans une conversation. Ce token p
 ## Ce qui est envoyé sur la branche `ict-backtest`
 
 - `ict_backtest/resultats/` : le bilan de chaque lancement (JSON).
-- `ict_backtest/donnees/` : les bougies de 5 min utilisées (au plus tous les 2 jours), pour rejouer exactement les mêmes tests.
+- `ict_backtest/donnees/` : les bougies de 5 min utilisées, un fichier par semestre (renvoyé seulement s'il a changé), pour rejouer exactement les mêmes tests.
+
+Si le token appartient à un autre compte que KerTec, tout part dans le dépôt public `ict-backtest-resultats` de ce compte.
 
 ## Réglages
 
