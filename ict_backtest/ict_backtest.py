@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.8"
+VERSION = "1.8.1"
 PINE = "8.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -41,7 +41,7 @@ RECHERCHE_JOURS = 1460
 
 # Les versions comparées : (clé, nom, bougies du moteur en minutes, réglages)
 V8 = dict(winMode="24 h/24", minQ="Tout", entryMode="market", minRR=3.0, maxRR=3.0, tgtR=3.0, useTP=False,
-          useBE=False, maxHold=30, memBars=100, trendFilter=True)
+          useBE=False, maxHold=30, memBars=540, trendFilter=True)
 REGLAGES = [
     ("v8", "v8.0 : 4 h, tendance du jour", 240, V8),
     ("v8_sans", "v8.0 sans le filtre de tendance", 240, dict(V8, trendFilter=False)),
