@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.1"
+VERSION = "1.2"
 PINE = "7.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -1264,6 +1264,28 @@ def compact(rows):
 
 
 # ═══════════════ GitHub : jeton (trousseau Pythonista), mise à jour, envoi ═══════════════
+def ask_token(text):
+    # Fenêtre de Pythonista ; le token va dans le trousseau. Annuler = rien ne change.
+    try:
+        import console as _c
+        tok = _c.password_alert("Token GitHub", text)
+    except KeyboardInterrupt:
+        return None
+    except Exception:
+        try:
+            tok = input("Token GitHub (Entrée pour passer) : ")
+        except Exception:
+            return None
+    tok = (tok or "").strip()
+    if tok:
+        try:
+            import keychain
+            keychain.set_password("ict_backtest", "github", tok)
+        except ImportError:
+            pass
+    return tok or None
+
+
 def get_token(ask):
     try:
         import keychain
@@ -1272,18 +1294,7 @@ def get_token(ask):
     tok = keychain.get_password("ict_backtest", "github")
     if tok or not ask:
         return tok
-    try:
-        import console as _c
-        tok = _c.password_alert("Token GitHub",
-                                "Colle ton token (il reste dans le trousseau de Pythonista). Annule pour ne rien envoyer.")
-    except KeyboardInterrupt:
-        return None
-    except Exception:
-        tok = input("Token GitHub (Entrée pour passer) : ")
-    tok = (tok or "").strip()
-    if tok:
-        keychain.set_password("ict_backtest", "github", tok)
-    return tok or None
+    return ask_token("Colle ton token (il reste dans le trousseau de Pythonista). Annule pour ne rien envoyer.")
 
 
 def forget_token():
@@ -1377,6 +1388,49 @@ def gh_put(token, path, blob, msg):
     return r.status_code, ("" if r.status_code in (200, 201) else _gh_msg(r))
 
 
+def flush_pending(token, loc):
+    # Envoie les bilans pas encore envoyés. Si GitHub refuse le token, demande tout de suite un nouveau token
+    # (une fois) et réessaie. Renvoie (token, nombre envoyé, tout est parti ?).
+    mk = os.path.join(data_dir(), "bilans_envoyes.json")
+    try:
+        with open(mk) as f:
+            done = set(json.load(f))
+    except Exception:
+        done = set()
+    if not os.path.isdir(loc):
+        return token, 0, True
+    pending = sorted(f for f in os.listdir(loc) if f.endswith(".json") and f not in done)
+    sent = 0
+    may_ask = True
+    i = 0
+    while i < len(pending):
+        fname = pending[i]
+        try:
+            with open(os.path.join(loc, fname), "rb") as f:
+                b = f.read()
+            code, msg = gh_put(token, GH_DIR + "/resultats/" + fname, b, "Bilan backtest %s" % fname[:-5])
+        except Exception as e:
+            say("Pas de réseau (%s) : bilan gardé sur ton iPhone." % str(e)[:60])
+            return token, sent, False
+        if code in (200, 201):
+            done.add(fname)
+            with open(mk, "w") as f:
+                json.dump(sorted(done), f)
+            sent += 1
+            i += 1
+            continue
+        if code in (401, 403, 404) and may_ask:
+            may_ask = False
+            say("❌ Le token enregistré ne peut pas écrire dans %s (%d : %s)." % (GH_REPO, code, msg))
+            new = ask_token("Ce token ne peut pas écrire dans %s. Colle le NOUVEAU token (Annule pour garder l'ancien)." % GH_REPO)
+            if new:
+                token = new
+                continue
+        gh_error(code, msg)
+        return token, sent, False
+    return token, sent, True
+
+
 def gh_error(code, msg):
     if code == 401:
         forget_token()
@@ -1459,6 +1513,12 @@ def main():
     token = get_token(upload) if not local else None
     if not local and self_update(token):
         return
+    # Des bilans d'avant pas encore partis ? On les envoie d'abord : si le token ne marche pas, on le sait tout de suite
+    if upload and token:
+        loc0 = os.path.join(data_dir(), "resultats")
+        token, n0, ok0 = flush_pending(token, loc0)
+        if n0:
+            say("📤 %d bilan%s d'avant envoyé%s." % (n0, "s" if n0 > 1 else "", "s" if n0 > 1 else ""))
     now = int(time.time() * 1000) // M5 * M5
     if local:
         os.environ["ICT_HOME"] = sys.argv[sys.argv.index("--local") + 1]
@@ -1520,29 +1580,10 @@ def main():
         say("\nPas de token : bilan gardé sur ton iPhone (%s)." % name)
         return
     say("\n📤 Envoi du bilan à Claude…")
-    # Ce bilan, plus ceux restés sur l'iPhone parce qu'un envoi d'avant a échoué
-    mk_res = os.path.join(data_dir(), "bilans_envoyes.json")
-    try:
-        with open(mk_res) as f:
-            done = set(json.load(f))
-    except Exception:
-        done = set()
-    pending = sorted(f for f in os.listdir(loc) if f.endswith(".json") and f not in done)
-    for fname in pending:
-        try:
-            with open(os.path.join(loc, fname), "rb") as f:
-                b = f.read()
-            code, msg = gh_put(token, GH_DIR + "/resultats/" + fname, b, "Bilan backtest %s" % fname[:-5])
-        except Exception as e:
-            say("Pas de réseau (%s) : bilan gardé sur ton iPhone." % str(e)[:60])
-            return
-        if code not in (200, 201):
-            gh_error(code, msg)
-            return
-        done.add(fname)
-        with open(mk_res, "w") as f:
-            json.dump(sorted(done), f)
-    say("✅ Envoyé%s. Dis à Claude « c'est lancé »." % (" (%d bilans)" % len(pending) if len(pending) > 1 else ""))
+    token, n1, ok1 = flush_pending(token, loc)
+    if not ok1:
+        return
+    say("✅ Envoyé%s. Dis à Claude « c'est lancé »." % (" (%d bilans)" % n1 if n1 > 1 else ""))
     # Les bougies, pour que Claude puisse tester ses améliorations sur les mêmes données (tous les 2 jours)
     mk = os.path.join(data_dir(), "envoi_bougies.json")
     try:
