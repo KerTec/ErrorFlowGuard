@@ -24,8 +24,8 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.7"
-PINE = "7.0"
+VERSION = "1.8"
+PINE = "8.0"
 
 # ═══════════════ Tes réglages ═══════════════
 SYMBOLES   = ["ETHUSDT", "BTCUSDT", "SOLUSDT"]  # le premier est le principal ; BTC/ETH servent aussi pour la SMT
@@ -39,12 +39,13 @@ RECHERCHE = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", 
              "LINKUSDT", "LTCUSDT", "DOTUSDT", "TRXUSDT"]
 RECHERCHE_JOURS = 1460
 
-# Les réglages comparés : (clé, nom, heures de trade, qualité minimum)
+# Les versions comparées : (clé, nom, bougies du moteur en minutes, réglages)
+V8 = dict(winMode="24 h/24", minQ="Tout", entryMode="market", minRR=3.0, maxRR=3.0, tgtR=3.0, useTP=False,
+          useBE=False, maxHold=30, memBars=100, trendFilter=True)
 REGLAGES = [
-    ("24h_tout", "Tes réglages (24 h/24, Tout)", "24 h/24", "Tout"),
-    ("kz_auto", "Par défaut (killzones, Auto)", "Killzones", "Auto (apprend)"),
-    ("kz_tout", "Killzones, Tout", "Killzones", "Tout"),
-    ("24h_auto", "24 h/24, Auto", "24 h/24", "Auto (apprend)"),
+    ("v8", "v8.0 : 4 h, tendance du jour", 240, V8),
+    ("v8_sans", "v8.0 sans le filtre de tendance", 240, dict(V8, trendFilter=False)),
+    ("v7", "v7.0 : 5 min (tes anciens réglages)", 5, dict(winMode="24 h/24", minQ="Tout")),
 ]
 
 # ═══════════════ GitHub ═══════════════
@@ -514,6 +515,7 @@ def prelude(D, X, drLen=None):
     P.sth, P.stl, P.yH, P.yL = fa(), fa(), fa(), fa()
     P.phDir, P.h1Dir, P.dBias = array("b", [0]) * n, array("b", [0]) * n, array("b", [0]) * n
     P.md = array("h", [0]) * n
+    P.dTrend = array("b", [0]) * n
     P.fvgBear, P.fvgBull, P.smtBear, P.smtBull, P.newDay, P.gate = ba(), ba(), ba(), ba(), ba(), ba()
     P.kWE, P.kLon, P.kAm, P.kPm, P.kSB, P.kMac, P.kNews, P.kAsia = ba(), ba(), ba(), ba(), ba(), ba(), ba(), ba()
     P.bsl, P.ssl, P.pvH, P.pvL = [None] * n, [None] * n, [None] * n, [None] * n
@@ -531,8 +533,22 @@ def prelude(D, X, drLen=None):
     taken = []
     prevB = prevS = None
     nanctx = (NAN,) * 9
+    curD = None
+    emaD = None
+    trendD = 0
+    aD = 2.0 / 21
     for i in range(n):
         o5, h5, l5, c5, t5 = O[i], Hh[i], L[i], C[i], T[i]
+        # Tendance du jour : la clôture du dernier jour (UTC) au-dessus ou en dessous de sa moyenne 20 jours
+        dd = t5 // DAY
+        if curD is None:
+            curD = dd
+        elif dd != curD:
+            dcl = C[i - 1]
+            emaD = dcl if emaD is None else aD * dcl + (1 - aD) * emaD
+            trendD = 1 if dcl > emaD else -1 if dcl < emaD else 0
+            curD = dd
+        P.dTrend[i] = trendD
         # ATR (14) et volatilité de la journée (288)
         trg = h5 - l5 if isna(c5Prev) else max(h5 - l5, abs(h5 - c5Prev), abs(l5 - c5Prev))
         atrV = trg if isna(atrV) else (atrV * 13 + trg) / 14
@@ -1049,6 +1065,8 @@ def engine(P, cfg):
                         cG = cat_of(s.grade, s.bAl, s.model)
                         if not accept_cat(cG):
                             s.skip = "cette note perd ici" if (minQ == AUTO and gN[cG] >= autoMin) else "note trop faible"
+                        elif g.get("trendFilter") and P.dTrend[i] != d:
+                            s.skip = "contre la tendance du jour"
                         elif not bothWays and s.bAl != 1:
                             s.skip = "pas dans le sens du biais"
                         elif cleanOnly and s.lqN > 0:
@@ -1643,16 +1661,13 @@ def gh_error(code, msg):
 
 
 # ═══════════════ Lancement ═══════════════
-TEST_1H = "Test 1 h (cassure, objectif 3 R)"
-
-
-def to_hour(D):
-    # Bougies d'une heure à partir des bougies de 5 min
+def to_tf(D, ms):
+    # Bougies de ms millisecondes (1 h, 4 h…) à partir des bougies de 5 min
     if D is None:
         return None
     T, O, Hh, L, C = [], [], [], [], []
     for t, o, h, lo, c in zip(D["t"], D["o"], D["h"], D["l"], D["c"]):
-        b = t - t % H1
+        b = t - t % ms
         if T and T[-1] == b:
             if h > Hh[-1]:
                 Hh[-1] = h
@@ -1675,25 +1690,23 @@ def run(data, t_start, risk, only=None):
             continue
         other = "ETHUSDT" if sym == "BTCUSDT" else "BTCUSDT"
         t1 = time.time()
-        P = prelude(data[sym], data.get(other))
         results[sym], accs[sym], alls[sym] = {}, {}, {}
-        for key, label, wm, mq in REGLAGES:
+        preludes = {}
+        for key, label, tf, cfg in REGLAGES:
             if only and key not in only:
                 continue
-            out = engine(P, dict(winMode=wm, minQ=mq))
+            if tf not in preludes:
+                if tf == 5:
+                    preludes[tf] = prelude(data[sym], data.get(other))
+                else:
+                    ms = tf * 60000
+                    preludes[tf] = prelude(to_tf(data[sym], ms), to_tf(data.get(other), ms), drLen=max(2, DAY // ms))
+            out = engine(preludes[tf], cfg)
             res, acc, rows = summarize(out, t_start)
             res["nom"] = label
             results[sym][key] = res
             accs[sym][key] = acc
             alls[sym][key] = rows
-        # Test 1 h : la même logique sur des bougies d'une heure, entrée à la cassure, objectif 3 R, 2 jours max
-        P1 = prelude(to_hour(data[sym]), to_hour(data.get(other)), drLen=24)
-        out = engine(P1, dict(winMode="24 h/24", minQ="Tout", entryMode="market", minRR=3.0, maxRR=3.0, tgtR=3.0,
-                              useTP=False, useBE=False, maxHold=48, memBars=300))
-        res, acc, rows = summarize(out, t_start)
-        res["nom"] = TEST_1H
-        results[sym]["1h_marche_3R"] = res
-        accs[sym]["1h_marche_3R"] = acc
         say("   %s rejoué en %s s" % (sym, fr(time.time() - t1, 1)))
     return results, accs, alls
 
@@ -1720,9 +1733,9 @@ def report(results, data, t_start, risk):
                 L.append("  " + " · ".join(parts))
         if si > 0:
             continue
-        main = results[sym].get("24h_tout") or next(iter(results[sym].values()))
+        main = results[sym].get("v8") or next(iter(results[sym].values()))
         L.append("")
-        L.append("Chaque note (tous les setups simulés, 24 h/24) :")
+        L.append("Chaque note (tous les setups simulés, %s) :" % main["nom"].split(" :")[0])
         L.extend(table(main["tous_par_note"]))
         L.append("")
         L.append("Par heure (%s) :" % main["nom"].split(" (")[0])
