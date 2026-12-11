@@ -24,8 +24,8 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "2.4"
-PINE = "8.3"
+VERSION = "2.4.1"
+PINE = "8.3.2"
 
 # ═══════════════ Tes réglages ═══════════════
 SYMBOLES   = ["ETHUSDT", "BTCUSDT", "SOLUSDT"]  # le premier est le principal ; BTC/ETH servent aussi pour la SMT
@@ -1101,11 +1101,26 @@ def engine(P, cfg):
                         if abs(sp - e) < 0.5 * atrV:
                             sp = e + 0.5 * atrV if d == -1 else e - 0.5 * atrV
                     rk = (sp - e) * (1 if d == -1 else -1)
+                    sp0 = sp
+                    if g.get("stopMode") == "fvg" and s.fOk:
+                        # Stop juste derrière la FVG (son bord le plus loin), jamais au-delà de la mèche
+                        fv = s.fTop + stopBuf * atrV if d == -1 else s.fBot - stopBuf * atrV
+                        sp = min(fv, sp0) if d == -1 else max(fv, sp0)
+                        if (sp - e) * (1 if d == -1 else -1) < 0.3 * atrV:
+                            sp = sp0
+                        rk = (sp - e) * (1 if d == -1 else -1)
                     capK = g.get("stopCapATR")
                     if capK and rk > capK * atrV:
                         # Stop rapproché : jamais plus loin que capK × ATR de l'entrée
                         rk = capK * atrV
                         sp = e + rk if d == -1 else e - rk
+                    if g.get("stopFvg") and s.fOk:
+                        # Jamais devant la FVG : au moins derrière son bord le plus loin (sans dépasser la mèche)
+                        fv = s.fTop + stopBuf * atrV if d == -1 else s.fBot - stopBuf * atrV
+                        fv = min(fv, sp0) if d == -1 else max(fv, sp0)
+                        if (fv - sp) * (1 if d == -1 else -1) > 0:
+                            sp = fv
+                            rk = (sp - e) * (1 if d == -1 else -1)
                     tgt0 = pick_target(d, e, rk, bsl, ssl) if rk > 0 else NAN
                     gone = rk > 0 and (c5 - e) * d >= 0.5 * abs(tgt0 - e)
                     if rk > 0 and not gone:
