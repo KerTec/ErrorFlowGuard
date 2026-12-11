@@ -20,14 +20,12 @@ Ensuite, ouvre `ict_backtest.py` dans Pythonista et appuie sur ▶. Le script se
 
 ## Le token GitHub (pour que Claude lise le bilan)
 
-1. Ouvre https://github.com/settings/personal-access-tokens/new
-2. Nom : `ict-backtest`. Expiration : 90 jours.
-3. Repository access : *Only select repositories*, puis **ErrorFlowGuard**.
-4. Permissions → Repository permissions → **Contents : Read and write**.
-5. *Generate token*, puis copie-le.
-6. Au premier lancement, Pythonista ouvre une fenêtre : colle le token dedans. Il reste dans le trousseau de ton iPhone.
+1. Ouvre https://github.com/settings/tokens/new?scopes=public_repo&description=ict-backtest : la case `public_repo` est déjà cochée.
+2. Expiration : 90 jours.
+3. *Generate token*, puis copie-le (il commence par `ghp_`).
+4. Lance ▶ dans Pythonista : une fenêtre s'ouvre, colle le token dedans. Il reste dans le trousseau de ton iPhone.
 
-Colle-le seulement dans cette fenêtre, jamais dans une conversation.
+Colle-le seulement dans cette fenêtre, jamais dans une conversation. Ce token peut écrire dans tes dépôts publics : supprime-le sur GitHub quand tu n'en as plus besoin.
 
 ## Ce qui est envoyé sur la branche `ict-backtest`
 

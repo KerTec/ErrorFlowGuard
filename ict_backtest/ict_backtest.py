@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.2"
+VERSION = "1.3"
 PINE = "7.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -1401,7 +1401,6 @@ def flush_pending(token, loc):
         return token, 0, True
     pending = sorted(f for f in os.listdir(loc) if f.endswith(".json") and f not in done)
     sent = 0
-    may_ask = True
     i = 0
     while i < len(pending):
         fname = pending[i]
@@ -1419,27 +1418,32 @@ def flush_pending(token, loc):
             sent += 1
             i += 1
             continue
-        if code in (401, 403, 404) and may_ask:
-            may_ask = False
+        if code in (401, 403, 404) and not _STATE["asked"]:
+            _STATE["asked"] = True
             say("❌ Le token enregistré ne peut pas écrire dans %s (%d : %s)." % (GH_REPO, code, msg))
             new = ask_token("Ce token ne peut pas écrire dans %s. Colle le NOUVEAU token (Annule pour garder l'ancien)." % GH_REPO)
             if new:
                 token = new
                 continue
         gh_error(code, msg)
+        _STATE["refused"] = True
         return token, sent, False
     return token, sent, True
 
 
+# Une seule demande de nouveau token par lancement ; « refused » : GitHub a dit non, on n'insiste pas
+_STATE = {"asked": False, "refused": False}
+TOKEN_URL = "github.com/settings/tokens/new?scopes=public_repo&description=ict-backtest"
+
+
 def gh_error(code, msg):
-    if code == 401:
-        forget_token()
-        say("❌ GitHub refuse le token (401 : %s). Je l'ai effacé : relance et colle un nouveau token." % msg)
-    elif code in (403, 404):
+    if code in (401, 403, 404):
+        if code == 401:
+            forget_token()
         say("❌ GitHub refuse l'écriture (%d : %s)." % (code, msg))
-        say("   Modifie le token sur github.com/settings/personal-access-tokens :")
-        say("   Repository access → %s, et Contents → Read and write." % GH_REPO)
-        say("   Pas besoin de le recoller : relance ▶ et j'enverrai aussi ce bilan.")
+        say("   Crée un token classique (la bonne case est déjà cochée) :")
+        say("   " + TOKEN_URL)
+        say("   Puis relance ▶ et colle-le : j'enverrai aussi les bilans gardés ici.")
     else:
         say("❌ GitHub a répondu %s (%s) : bilan gardé sur ton iPhone." % (code, msg))
 
@@ -1578,6 +1582,9 @@ def main():
         return
     if not token:
         say("\nPas de token : bilan gardé sur ton iPhone (%s)." % name)
+        return
+    if _STATE["refused"]:
+        say("\nBilan gardé sur ton iPhone : il partira quand le token marchera.")
         return
     say("\n📤 Envoi du bilan à Claude…")
     token, n1, ok1 = flush_pending(token, loc)
