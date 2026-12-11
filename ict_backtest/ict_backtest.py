@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.8.3"
+VERSION = "1.9"
 PINE = "8.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -91,8 +91,14 @@ def isna(x):
     return x != x
 
 
+CONSOLE = []
+RUN = {"token": None, "stamp": None}
+
+
 def say(*a):
-    print(*a)
+    msg = " ".join(str(x) for x in a)
+    CONSOLE.append(msg)
+    print(msg)
     sys.stdout.flush()
 
 
@@ -387,6 +393,7 @@ def research_data(token):
         sent = {}
     say("📚 Données de recherche pour Claude (1 h, %d cryptos, %d ans)…" % (len(RECHERCHE), RECHERCHE_JOURS // 365))
     n_ok = 0
+    loaded = {}
     for sym in RECHERCHE:
         try:
             D = load_1h(sym, now - RECHERCHE_JOURS * DAY, now)
@@ -395,6 +402,7 @@ def research_data(token):
             continue
         if not D["t"]:
             continue
+        loaded[sym] = D
         blob = enc_csvgz(sym, D["dec"], D["t"], D["o"], D["h"], D["l"], D["c"])
         hsh = hashlib.sha1(gzip.decompress(blob)).hexdigest()
         prev = sent.get(sym) or ["", 0]
@@ -419,6 +427,7 @@ def research_data(token):
         with open(mk, "w") as f:
             json.dump(sent, f)
     say("   %d cryptos à jour." % n_ok)
+    return loaded
 
 
 # ═══════════════ Contexte : journée de New York, semaine, tendance H1 (comme h1Ctx du Pine) ═══════════════
@@ -1671,6 +1680,58 @@ def gh_error(code, msg):
         say("❌ GitHub a répondu %s (%s) : bilan gardé sur ton iPhone." % (code, msg))
 
 
+# ═══════════════ Suivi de la v8.0 : le vrai test, sur des bougies que personne n'avait vues ═══════════════
+V8_DEBUT = 1796990400000  # 11/12/2026 12 h UTC : la v8.0 a été choisie avec les données d'avant
+
+
+def suivi_v8(d1h):
+    if not d1h:
+        return
+    say("")
+    say("📈 Suivi de la v8.0 depuis le 11/12/26 (bougies jamais vues) :")
+    tot, tot4, parts = [], [], []
+    for sym in RECHERCHE:
+        D = d1h.get(sym)
+        if D is None or not D["t"]:
+            continue
+        oth = d1h.get("ETHUSDT" if sym == "BTCUSDT" else "BTCUSDT")
+        try:
+            P = prelude(to_tf(D, 4 * H1), to_tf(oth, 4 * H1), drLen=6)
+            out = engine(P, V8)
+        except Exception as e:
+            say("   %s : %s" % (sym, str(e)[:60]))
+            continue
+        acc = [r for r in out["trades"] if r[I_ACC]]
+        fw = [r[I_R] for r in acc if r[I_TO] >= V8_DEBUT]
+        tot += fw
+        tot4 += [r[I_R] for r in acc]
+        parts.append("%s %d%s" % (sym[:-4], len(fw), (" %s" % fr(sum(fw), 1, True)) if fw else ""))
+    for k in range(0, len(parts), 4):
+        say("   " + " · ".join(parts[k:k + 4]))
+    if tot:
+        say("   Total : %d trades · %s R par trade · %s R" % (len(tot), fr(sum(tot) / len(tot), 2, True), fr(sum(tot), 1, True)))
+    else:
+        say("   Total : pas encore de trade fini depuis le 11/12.")
+    if tot4:
+        say("   Pour comparer, sur 4 ans : %d trades · %s R par trade" % (len(tot4), fr(sum(tot4) / len(tot4), 2, True)))
+
+
+def send_console():
+    # Le texte de la console, pour que Claude le lise sans copier-coller
+    tok, stamp = RUN["token"], RUN["stamp"]
+    if not tok or not stamp or _STATE["refused"]:
+        return
+    blob = ("\n".join(CONSOLE) + "\n").encode("utf-8")
+    for attempt in range(3):
+        try:
+            code, msg = gh_put(tok, GH_DIR + "/console/" + stamp + "_v" + VERSION + ".txt", blob, "Console " + stamp)
+            if code in (200, 201):
+                return
+        except Exception:
+            pass
+        time.sleep(3)
+
+
 # ═══════════════ Lancement ═══════════════
 def to_tf(D, ms):
     # Bougies de ms millisecondes (1 h, 4 h…) à partir des bougies de 5 min
@@ -1759,14 +1820,16 @@ def report(results, data, t_start, risk):
     return L
 
 
-def main():
+def _main():
     t_run = time.time()
     local = "--local" in sys.argv
     say("══ ICT à la lettre v%s · backtest %s ══" % (PINE, VERSION))
     upload = not local and ENVOYER and os.environ.get("ICT_NO_UPLOAD") != "1"
     # Le token n'est demandé qu'une fois (il reste ensuite dans le trousseau de Pythonista)
     token = get_token(upload) if not local else None
+    RUN["token"] = token if upload else None
     if not local and self_update(token):
+        RUN["token"] = None
         return
     # Des bilans d'avant pas encore partis ? On les envoie d'abord : si le token ne marche pas, on le sait tout de suite
     if upload and token:
@@ -1780,10 +1843,12 @@ def main():
             new = ask_token("GitHub refuse ce token. Colle un NOUVEAU token (Annule pour ne rien envoyer).")
             if new:
                 token = new
+                RUN["token"] = token
                 ok, why = setup_target(token)
         if ok:
             loc0 = os.path.join(data_dir(), "resultats")
             token, n0, ok0 = flush_pending(token, loc0)
+            RUN["token"] = token
             if n0:
                 say("📤 %d bilan%s d'avant envoyé%s." % (n0, "s" if n0 > 1 else "", "s" if n0 > 1 else ""))
         else:
@@ -1826,6 +1891,7 @@ def main():
         plot_equity(sym0, curves, png)
     # Le fichier pour Claude
     stamp = datetime.now(timezone.utc)
+    RUN["stamp"] = stamp.strftime("%Y-%m-%d_%H%M%S")
     payload = dict(
         script="ict_backtest", version=VERSION, pine=PINE, lance_le=stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
         appareil=sys.platform, python=sys.version.split()[0],
@@ -1854,6 +1920,7 @@ def main():
         return
     say("\n📤 Envoi du bilan à Claude…")
     token, n1, ok1 = flush_pending(token, loc)
+    RUN["token"] = token
     if not ok1:
         return
     where = "" if TARGET["repo"] == GH_REPO else " sur github.com/%s/%s" % (TARGET["owner"], TARGET["repo"])
@@ -1888,11 +1955,30 @@ def main():
                 break
         with open(mk, "w") as f:
             json.dump(sent, f)
+    d1h = None
     try:
-        research_data(token)
+        d1h = research_data(token)
     except Exception as e:
         say("   recherche : %s" % str(e)[:80])
+    try:
+        suivi_v8(d1h)
+    except Exception as e:
+        say("   suivi : %s" % str(e)[:80])
     say("Fait en %s s." % fr(time.time() - t_run, 0))
+
+
+def main():
+    try:
+        _main()
+    except Exception:
+        import traceback
+        say("❌ Erreur du script :")
+        for ln in traceback.format_exc().rstrip().split("\n")[-8:]:
+            say("   " + ln)
+    finally:
+        if RUN["stamp"] is None:
+            RUN["stamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
+        send_console()
 
 
 if __name__ == "__main__":
