@@ -1102,22 +1102,29 @@ def engine(P, cfg):
                             sp = e + 0.5 * atrV if d == -1 else e - 0.5 * atrV
                     rk = (sp - e) * (1 if d == -1 else -1)
                     sp0 = sp
+                    fvL = g.get("fvgLvl")
+                    if s.fOk:
+                        # Niveau de la FVG pour le stop : derrière son bord le plus loin (défaut) ou à une fraction (0,5 = milieu)
+                        if fvL is None:
+                            fvg_stop = s.fTop + stopBuf * atrV if d == -1 else s.fBot - stopBuf * atrV
+                        else:
+                            fvg_stop = s.fBot + fvL * (s.fTop - s.fBot) if d == -1 else s.fTop - fvL * (s.fTop - s.fBot)
+                        fvg_stop = min(fvg_stop, sp0) if d == -1 else max(fvg_stop, sp0)
+                    noCap = False
                     if g.get("stopMode") == "fvg" and s.fOk:
-                        # Stop juste derrière la FVG (son bord le plus loin), jamais au-delà de la mèche
-                        fv = s.fTop + stopBuf * atrV if d == -1 else s.fBot - stopBuf * atrV
-                        sp = min(fv, sp0) if d == -1 else max(fv, sp0)
-                        if (sp - e) * (1 if d == -1 else -1) < 0.3 * atrV:
-                            sp = sp0
+                        # Stop sur la FVG, jamais au-delà de la mèche ; trop près de l'entrée (< 0,3 ATR) : on garde l'autre stop
+                        if (fvg_stop - e) * (1 if d == -1 else -1) >= 0.3 * atrV:
+                            sp = fvg_stop
+                            noCap = not g.get("fvgCap")
                         rk = (sp - e) * (1 if d == -1 else -1)
                     capK = g.get("stopCapATR")
-                    if capK and rk > capK * atrV:
+                    if capK and rk > capK * atrV and not noCap:
                         # Stop rapproché : jamais plus loin que capK × ATR de l'entrée
                         rk = capK * atrV
                         sp = e + rk if d == -1 else e - rk
                     if g.get("stopFvg") and s.fOk:
-                        # Jamais devant la FVG : au moins derrière son bord le plus loin (sans dépasser la mèche)
-                        fv = s.fTop + stopBuf * atrV if d == -1 else s.fBot - stopBuf * atrV
-                        fv = min(fv, sp0) if d == -1 else max(fv, sp0)
+                        # Jamais devant la FVG (ou son milieu) : le stop recule jusqu'à ce niveau, sans dépasser la mèche
+                        fv = fvg_stop
                         if (fv - sp) * (1 if d == -1 else -1) > 0:
                             sp = fv
                             rk = (sp - e) * (1 if d == -1 else -1)
