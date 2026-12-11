@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.9"
+VERSION = "2.0"
 PINE = "8.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -36,7 +36,10 @@ ENVOYER    = True     # envoyer le bilan sur GitHub pour Claude
 
 # Données de recherche pour Claude : bougies d'une heure, plusieurs cryptos, plusieurs années (léger et rapide)
 RECHERCHE = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT",
-             "LINKUSDT", "LTCUSDT", "DOTUSDT", "TRXUSDT"]
+             "LINKUSDT", "LTCUSDT", "DOTUSDT", "TRXUSDT",
+             # 18 de plus, pour voir si la v8.0 tient aussi ailleurs (plus de trades par jour, même risque)
+             "ATOMUSDT", "NEARUSDT", "UNIUSDT", "ETCUSDT", "FILUSDT", "APTUSDT", "ARBUSDT", "OPUSDT", "INJUSDT",
+             "SUIUSDT", "AAVEUSDT", "BCHUSDT", "XLMUSDT", "HBARUSDT", "ICPUSDT", "TAOUSDT", "ZECUSDT", "PEPEUSDT"]
 RECHERCHE_JOURS = 1460
 
 # Les versions comparées : (clé, nom, bougies du moteur en minutes, réglages)
@@ -354,6 +357,8 @@ def load_1h(sym, start, now):
     changed = False
     if not D["t"] or D["t"][0] > start + H1:
         end_b = D["t"][0] if D["t"] else now
+        if not D["t"]:
+            say("   📥 %s : bougies de 1 h sur %d ans…" % (sym, max(1, (end_b - start) // (365 * DAY))))
         pre = dict(t=[], o=[], h=[], l=[], c=[])
         a = start
         while a < end_b:
