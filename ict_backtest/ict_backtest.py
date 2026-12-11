@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.5"
+VERSION = "1.6"
 PINE = "7.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -396,10 +396,10 @@ class Obj(object):
 
 
 # ═══════════════ Prélude : tout ce qui ne dépend pas des réglages, une fois par bougie de 5 min ═══════════════
-def prelude(D, X):
+def prelude(D, X, drLen=None):
     T, O, Hh, L, C = D["t"], D["o"], D["h"], D["l"], D["c"]
     n = len(T)
-    drLen, smtLen = DEF["drLen"], DEF["smtLen"]
+    drLen, smtLen = (drLen or DEF["drLen"]), DEF["smtLen"]
     ctx = build_h1ctx(T, Hh, L, C)
     W = build_weeks(T, Hh, L)
     XH = array("d", [NAN]) * n
@@ -923,6 +923,8 @@ def engine(P, cfg):
                         e = (s.fBot + entryPct / 100 * (s.fTop - s.fBot)) if d == -1 else (s.fTop - entryPct / 100 * (s.fTop - s.fBot))
                     else:
                         e = s.red
+                    if g.get("entryMode") == "market":
+                        e = c5
                     sp = s.ext + stopBuf * atrV if d == -1 else s.ext - stopBuf * atrV
                     rk = (sp - e) * (1 if d == -1 else -1)
                     tgt0 = pick_target(d, e, rk, bsl, ssl) if rk > 0 else NAN
@@ -975,6 +977,18 @@ def engine(P, cfg):
                         s.oBar = i
                         s.oTime = t5
                         s.st = 3
+                        if g.get("entryMode") == "market":
+                            # Test 1 h : entrée au marché à la clôture de la vraie cassure, pas d'ordre dans la FVG
+                            s.fillPx = c5
+                            s.tBar = i
+                            s.tTime = t5
+                            s.tStop = s.stp
+                            s.be = s.beArm = s.hit1 = s.hit2 = False
+                            s.rem = 1.0
+                            s.rAcc = s.pAcc = 0.0
+                            s.st = 4
+                            if s.acc:
+                                tradesToday += 1
                         s.x = (int(po3ok), int(h1ok), sess_of(P, i), int(P.phDir[i]), P.phER[i], P.volR[i])
                         if s.acc:
                             accBusy = True
@@ -1250,7 +1264,7 @@ def plot_equity(sym, curves, path):
         import matplotlib.dates as mdates
     except Exception:
         return False
-    colors = ("#257de0", "#f47230", "#00b894", "#f2a600")
+    colors = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac")
     fig, ax = plt.subplots(figsize=(6.4, 4.4), dpi=110)
     for spine in ("top", "right"):
         ax.spines[spine].set_visible(False)
@@ -1262,7 +1276,7 @@ def plot_equity(sym, curves, path):
             acc += r[I_R]
             xs.append(datetime.fromtimestamp(r[I_TX] / 1000.0, timezone.utc))
             ys.append(acc)
-        ax.plot(xs, ys, color=colors[k % 4], lw=2, label=label)
+        ax.plot(xs, ys, color=colors[k % 5], lw=2, label=label)
         ax.annotate("%s R" % fr(ys[-1], 0, True), (xs[-1], ys[-1]), xytext=(4, 0), textcoords="offset points",
                     fontsize=7, color="#333333", va="center")
     ax.axhline(0, color="#999999", lw=0.8)
@@ -1271,7 +1285,8 @@ def plot_equity(sym, curves, path):
     ax.set_ylabel("R", fontsize=8, color="#666666")
     ax.tick_params(labelsize=7, colors="#666666")
     ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=3, maxticks=7))
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m"))
+    span = max((r[I_TX] for _, rows in curves for r in rows), default=0) - min((r[I_TX] for _, rows in curves for r in rows), default=0)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%y" if span > 300 * DAY else "%d/%m"))
     ax.legend(fontsize=7, frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.08), ncol=2)
     fig.subplots_adjust(left=0.09, right=0.89, top=0.92, bottom=0.22)
     fig.savefig(path)
@@ -1540,6 +1555,31 @@ def gh_error(code, msg):
 
 
 # ═══════════════ Lancement ═══════════════
+TEST_1H = "Test 1 h (cassure, objectif 3 R)"
+
+
+def to_hour(D):
+    # Bougies d'une heure à partir des bougies de 5 min
+    if D is None:
+        return None
+    T, O, Hh, L, C = [], [], [], [], []
+    for t, o, h, lo, c in zip(D["t"], D["o"], D["h"], D["l"], D["c"]):
+        b = t - t % H1
+        if T and T[-1] == b:
+            if h > Hh[-1]:
+                Hh[-1] = h
+            if lo < L[-1]:
+                L[-1] = lo
+            C[-1] = c
+        else:
+            T.append(b)
+            O.append(o)
+            Hh.append(h)
+            L.append(lo)
+            C.append(c)
+    return dict(sym=D["sym"], dec=D["dec"], t=T, o=O, h=Hh, l=L, c=C)
+
+
 def run(data, t_start, risk, only=None):
     results, accs, alls = {}, {}, {}
     for sym in SYMBOLES:
@@ -1558,6 +1598,14 @@ def run(data, t_start, risk, only=None):
             results[sym][key] = res
             accs[sym][key] = acc
             alls[sym][key] = rows
+        # Test 1 h : la même logique sur des bougies d'une heure, entrée à la cassure, objectif 3 R, 2 jours max
+        P1 = prelude(to_hour(data[sym]), to_hour(data.get(other)), drLen=24)
+        out = engine(P1, dict(winMode="24 h/24", minQ="Tout", entryMode="market", minRR=3.0, maxRR=3.0, tgtR=3.0,
+                              useTP=False, useBE=False, maxHold=48, memBars=300))
+        res, acc, rows = summarize(out, t_start)
+        res["nom"] = TEST_1H
+        results[sym]["1h_marche_3R"] = res
+        accs[sym]["1h_marche_3R"] = acc
         say("   %s rejoué en %s s" % (sym, fr(time.time() - t1, 1)))
     return results, accs, alls
 
