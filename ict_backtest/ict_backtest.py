@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.6"
+VERSION = "1.7"
 PINE = "7.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -33,6 +33,11 @@ JOURS      = 730      # jours testés (plus 14 jours de chauffe avant)
 CAPITAL    = 1000.0   # ton capital (USDT)
 RISQUE_PCT = 0.5      # ce que tu acceptes de perdre par trade (% du capital)
 ENVOYER    = True     # envoyer le bilan sur GitHub pour Claude
+
+# Données de recherche pour Claude : bougies d'une heure, plusieurs cryptos, plusieurs années (léger et rapide)
+RECHERCHE = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT",
+             "LINKUSDT", "LTCUSDT", "DOTUSDT", "TRXUSDT"]
+RECHERCHE_JOURS = 1460
 
 # Les réglages comparés : (clé, nom, heures de trade, qualité minimum)
 REGLAGES = [
@@ -204,7 +209,7 @@ def _decimals(s):
     return len(s.split(".")[1]) if "." in s else 0
 
 
-def fetch_klines(sym, start, end):
+def fetch_klines(sym, start, end, interval="5m", step=M5):
     import requests
     rows = []
     dec = 0
@@ -218,7 +223,7 @@ def fetch_klines(sym, start, end):
             host = HOSTS[(hi + k) % len(HOSTS)]
             try:
                 r = requests.get(host + "/api/v3/klines", timeout=20,
-                                 params={"symbol": sym, "interval": "5m", "startTime": t, "endTime": end - 1, "limit": 1000})
+                                 params={"symbol": sym, "interval": interval, "startTime": t, "endTime": end - 1, "limit": 1000})
                 if r.status_code == 200:
                     data = r.json()
                     hi = (hi + k) % len(HOSTS)
@@ -242,7 +247,7 @@ def fetch_klines(sym, start, end):
                 d = _decimals(s)
                 if d > dec:
                     dec = d
-        t = int(data[-1][0]) + M5
+        t = int(data[-1][0]) + step
         nreq += 1
         if nreq % 30 == 0:
             say("   … %s jusqu'au %s" % (sym, paris(t, "%d/%m/%y")))
@@ -326,6 +331,89 @@ def load_symbol(sym, start, now, offline=False):
         with open(path, "wb") as f:
             f.write(enc_csvgz(sym, D["dec"], D["t"], D["o"], D["h"], D["l"], D["c"]))
     return D
+
+
+def load_1h(sym, start, now):
+    path = os.path.join(data_dir(), sym + "_1h.csv.gz")
+    D = None
+    if os.path.isfile(path):
+        try:
+            with open(path, "rb") as f:
+                D = dec_csvgz(f.read())
+        except Exception:
+            D = None
+    if D is None:
+        D = dict(sym=sym, dec=0, t=[], o=[], h=[], l=[], c=[])
+    changed = False
+    if not D["t"] or D["t"][0] > start + H1:
+        end_b = D["t"][0] if D["t"] else now
+        pre = dict(t=[], o=[], h=[], l=[], c=[])
+        a = start
+        while a < end_b:
+            b = min(a + 365 * DAY, end_b)
+            rows, dec = fetch_klines(sym, a, b, "1h", H1)
+            rows = [r for r in rows if a <= r[0] < b]
+            D["dec"] = max(D["dec"], dec)
+            for key, j in (("t", 0), ("o", 1), ("h", 2), ("l", 3), ("c", 4)):
+                pre[key].extend(r[j] for r in rows)
+            a = b
+        for key in ("t", "o", "h", "l", "c"):
+            D[key] = pre[key] + D[key]
+        changed = bool(pre["t"])
+    last = D["t"][-1] if D["t"] else start - H1
+    if last + H1 < now:
+        rows, dec = fetch_klines(sym, last + H1, now, "1h", H1)
+        rows = [r for r in rows if last < r[0] and r[0] + H1 <= now]
+        D["dec"] = max(D["dec"], dec)
+        for key, j in (("t", 0), ("o", 1), ("h", 2), ("l", 3), ("c", 4)):
+            D[key].extend(r[j] for r in rows)
+        changed = changed or bool(rows)
+    if changed and D["t"]:
+        with open(path, "wb") as f:
+            f.write(enc_csvgz(sym, D["dec"], D["t"], D["o"], D["h"], D["l"], D["c"]))
+    return D
+
+
+def research_data(token):
+    # Bougies d'une heure de plusieurs cryptos sur plusieurs années, envoyées au plus une fois par jour
+    import hashlib
+    now = int(time.time() * 1000) // H1 * H1
+    mk = os.path.join(data_dir(), "envoi_recherche.json")
+    try:
+        with open(mk) as f:
+            sent = json.load(f)
+    except Exception:
+        sent = {}
+    say("📚 Données de recherche pour Claude (1 h, %d cryptos, %d ans)…" % (len(RECHERCHE), RECHERCHE_JOURS // 365))
+    n_ok = 0
+    for sym in RECHERCHE:
+        try:
+            D = load_1h(sym, now - RECHERCHE_JOURS * DAY, now)
+        except Exception as e:
+            say("   %s : %s" % (sym, str(e)[:60]))
+            continue
+        if not D["t"]:
+            continue
+        blob = enc_csvgz(sym, D["dec"], D["t"], D["o"], D["h"], D["l"], D["c"])
+        hsh = hashlib.sha1(gzip.decompress(blob)).hexdigest()
+        prev = sent.get(sym) or ["", 0]
+        if prev[0] == hsh or time.time() - prev[1] < 20 * 3600:
+            n_ok += 1
+            continue
+        try:
+            code, msg = gh_put(token, GH_DIR + "/donnees_1h/%s_1h.csv.gz" % sym, blob, "Bougies 1 h %s" % sym)
+        except Exception as e:
+            say("   %s : %s" % (sym, str(e)[:60]))
+            break
+        if code in (200, 201):
+            sent[sym] = [hsh, time.time()]
+            n_ok += 1
+        else:
+            say("   %s : GitHub a répondu %s (%s)" % (sym, code, msg))
+            break
+        with open(mk, "w") as f:
+            json.dump(sent, f)
+    say("   %d cryptos à jour." % n_ok)
 
 
 # ═══════════════ Contexte : journée de New York, semaine, tendance H1 (comme h1Ctx du Pine) ═══════════════
@@ -1776,6 +1864,10 @@ def main():
                 break
         with open(mk, "w") as f:
             json.dump(sent, f)
+    try:
+        research_data(token)
+    except Exception as e:
+        say("   recherche : %s" % str(e)[:80])
     say("Fait en %s s." % fr(time.time() - t_run, 0))
 
 
