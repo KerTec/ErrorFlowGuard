@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.8.2"
+VERSION = "1.8.3"
 PINE = "8.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -1618,12 +1618,19 @@ def flush_pending(token, loc):
     i = 0
     while i < len(pending):
         fname = pending[i]
-        try:
-            with open(os.path.join(loc, fname), "rb") as f:
-                b = f.read()
-            code, msg = gh_put(token, GH_DIR + "/resultats/" + fname, b, "Bilan backtest %s" % fname[:-5])
-        except Exception as e:
-            say("Pas de réseau (%s) : bilan gardé sur ton iPhone." % str(e)[:60])
+        with open(os.path.join(loc, fname), "rb") as f:
+            b = f.read()
+        err = None
+        for attempt in range(3):
+            try:
+                code, msg = gh_put(token, GH_DIR + "/resultats/" + fname, b, "Bilan backtest %s" % fname[:-5])
+                err = None
+                break
+            except Exception as e:
+                err = e
+                time.sleep(3 * (attempt + 1))
+        if err is not None:
+            say("Pas de réseau (%s) : bilan gardé sur ton iPhone, il partira au prochain lancement." % str(err)[:60])
             return token, sent, False
         if code in (200, 201):
             done.add(fname)
