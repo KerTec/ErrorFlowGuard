@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
-VERSION = "1.0"
+VERSION = "1.1"
 PINE = "7.0"
 
 # ═══════════════ Tes réglages ═══════════════
@@ -1353,7 +1353,15 @@ def self_update(token):
     return True
 
 
+def _gh_msg(r):
+    try:
+        return str(r.json().get("message", ""))[:120]
+    except Exception:
+        return r.text[:120] if hasattr(r, "text") else ""
+
+
 def gh_put(token, path, blob, msg):
+    # Renvoie (code HTTP, message de GitHub)
     import requests
     url = API + path
     sha = None
@@ -1361,12 +1369,25 @@ def gh_put(token, path, blob, msg):
     if r.status_code == 200:
         sha = r.json().get("sha")
     elif r.status_code in (401, 403):
-        return r.status_code
+        return r.status_code, _gh_msg(r)
     body = {"message": msg, "content": base64.b64encode(blob).decode("ascii"), "branch": GH_BRANCH}
     if sha:
         body["sha"] = sha
     r = requests.put(url, json=body, timeout=90, headers=gh_headers(token))
-    return r.status_code
+    return r.status_code, ("" if r.status_code in (200, 201) else _gh_msg(r))
+
+
+def gh_error(code, msg):
+    if code == 401:
+        forget_token()
+        say("❌ GitHub refuse le token (401 : %s). Je l'ai effacé : relance et colle un nouveau token." % msg)
+    elif code in (403, 404):
+        say("❌ GitHub refuse l'écriture (%d : %s)." % (code, msg))
+        say("   Modifie le token sur github.com/settings/personal-access-tokens :")
+        say("   Repository access → %s, et Contents → Read and write." % GH_REPO)
+        say("   Pas besoin de le recoller : relance ▶ et j'enverrai aussi ce bilan.")
+    else:
+        say("❌ GitHub a répondu %s (%s) : bilan gardé sur ton iPhone." % (code, msg))
 
 
 # ═══════════════ Lancement ═══════════════
@@ -1499,23 +1520,29 @@ def main():
         say("\nPas de token : bilan gardé sur ton iPhone (%s)." % name)
         return
     say("\n📤 Envoi du bilan à Claude…")
+    # Ce bilan, plus ceux restés sur l'iPhone parce qu'un envoi d'avant a échoué
+    mk_res = os.path.join(data_dir(), "bilans_envoyes.json")
     try:
-        code = gh_put(token, GH_DIR + "/resultats/" + name, blob, "Bilan backtest v%s (%s)" % (VERSION, ", ".join(results)))
-    except Exception as e:
-        say("Pas de réseau (%s) : bilan gardé sur ton iPhone." % str(e)[:60])
-        return
-    if code in (200, 201):
-        say("✅ Envoyé. Dis à Claude « c'est lancé ».")
-    elif code == 401:
-        forget_token()
-        say("❌ Token refusé (expiré ?). Je l'ai effacé : relance et colle un nouveau token.")
-        return
-    elif code in (403, 404):
-        say("❌ Le token n'a pas le droit d'écrire dans %s (Contents : Read and write)." % GH_REPO)
-        return
-    else:
-        say("❌ GitHub a répondu %s : bilan gardé sur ton iPhone." % code)
-        return
+        with open(mk_res) as f:
+            done = set(json.load(f))
+    except Exception:
+        done = set()
+    pending = sorted(f for f in os.listdir(loc) if f.endswith(".json") and f not in done)
+    for fname in pending:
+        try:
+            with open(os.path.join(loc, fname), "rb") as f:
+                b = f.read()
+            code, msg = gh_put(token, GH_DIR + "/resultats/" + fname, b, "Bilan backtest %s" % fname[:-5])
+        except Exception as e:
+            say("Pas de réseau (%s) : bilan gardé sur ton iPhone." % str(e)[:60])
+            return
+        if code not in (200, 201):
+            gh_error(code, msg)
+            return
+        done.add(fname)
+        with open(mk_res, "w") as f:
+            json.dump(sorted(done), f)
+    say("✅ Envoyé%s. Dis à Claude « c'est lancé »." % (" (%d bilans)" % len(pending) if len(pending) > 1 else ""))
     # Les bougies, pour que Claude puisse tester ses améliorations sur les mêmes données (tous les 2 jours)
     mk = os.path.join(data_dir(), "envoi_bougies.json")
     try:
@@ -1528,12 +1555,12 @@ def main():
             continue
         try:
             blob2 = enc_csvgz(sym, D["dec"], D["t"], D["o"], D["h"], D["l"], D["c"])
-            code2 = gh_put(token, GH_DIR + "/donnees/%s_5m.csv.gz" % sym, blob2, "Bougies %s" % sym)
+            code2, msg2 = gh_put(token, GH_DIR + "/donnees/%s_5m.csv.gz" % sym, blob2, "Bougies %s" % sym)
             if code2 in (200, 201):
                 sent[sym] = D["t"][-1]
                 say("   bougies %s envoyées (%d ko)" % (sym, len(blob2) // 1024))
             else:
-                say("   bougies %s : GitHub a répondu %s" % (sym, code2))
+                say("   bougies %s : GitHub a répondu %s (%s)" % (sym, code2, msg2))
         except Exception as e:
             say("   bougies %s : %s" % (sym, str(e)[:60]))
     with open(mk, "w") as f:

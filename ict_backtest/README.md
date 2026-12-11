@@ -13,7 +13,7 @@ données de Binance (ETHUSDT et BTCUSDT, 180 jours). Il compare quatre réglages
 Colle cette ligne dans la console de Pythonista :
 
 ```python
-import requests,os,runpy;p=os.path.expanduser('~/Documents/ict_backtest.py');open(p,'w',encoding='utf-8').write(requests.get('https://raw.githubusercontent.com/KerTec/ErrorFlowGuard/ict-backtest/ict_backtest/ict_backtest.py').text);runpy.run_path(p,run_name='__main__')
+import requests,os,runpy;p=os.path.expanduser('~/Documents/ict_backtest.py');_=open(p,'w',encoding='utf-8').write(requests.get('https://raw.githubusercontent.com/KerTec/ErrorFlowGuard/ict-backtest/ict_backtest/ict_backtest.py').text);_=runpy.run_path(p,run_name='__main__')
 ```
 
 Ensuite, ouvre `ict_backtest.py` dans Pythonista et appuie sur ▶. Le script se met à jour tout seul à chaque lancement.
